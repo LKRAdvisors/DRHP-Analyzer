@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+<title>LKR Advisors — DRHP Analyser</title>
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+html,body,#root{height:100%;overflow:hidden}
+body{font-family:'Segoe UI',system-ui,sans-serif}
+::-webkit-scrollbar{width:5px}::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:#CBD5E1;border-radius:4px}
+@keyframes spin{to{transform:rotate(360deg)}}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useCallback, useRef } = React;
+
+/* ══ PDF.js ══ */
+const PDFJS_VER = "3.11.174";
+const PDFJS_CDN = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${PDFJS_VER}`;
+function usePDFJS() {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    if (window.pdfjsLib) { setReady(true); return; }
+    const s = document.createElement("script");
+    s.src = `${PDFJS_CDN}/pdf.min.js`;
+    s.onload = () => { window.pdfjsLib.GlobalWorkerOptions.workerSrc = `${PDFJS_CDN}/pdf.worker.min.js`; setReady(true); };
+    document.head.appendChild(s);
+  }, []);
+  return ready;
+}
+async function extractPDFText(arrayBuffer, onProgress) {
+  const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+  const total = pdf.numPages; let text = "";
+  for (let i = 1; i <= total; i++) {
+    const page = await pdf.getPage(i);
+    const content = await page.getTextContent();
+    text += `\n=P${i}=\n` + content.items.map(x => x.str).join(" ");
+    onProgress(Math.round((i / total) * 50));
+  }
+  return { text, totalPages: total };
+}
+
+/* ══ jsPDF ══ */
+function useJsPDF() {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    if (window.jspdf) { setReady(true); return; }
+    const s = document.createElement("script");
+    s.src = "https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js";
+    s.onload = () => setReady(true); document.head.appendChild(s);
+  }, []);
+  return ready;
+}
+
+/* ══ API — calls our own backend, no key in browser ══ */
+async function callAI(prompt, maxTokens) {
+  const res = await fetch("/api/gemini", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt, maxTokens: maxTokens || 16000 }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "Server error");
+  return data.text || "";
+}
+
+async function getCompanyName(text) {
+  try {
+    const r = await callAI(`Extract only the full legal company name from this DRHP cover page text. Reply with just the name, nothing else.\n\n${text.slice(0, 3000)}`, 80);
+    return r.trim().replace(/['"*#]/g, "") || "Unknown Company";
+  } catch (_) { return "Unknown Company"; }
+}
+
+async function runAnalysis(text, onProgress) {
+  onProgress(55);
+  const questions = ALL_POINTS.map(p => `${p.id}: ${p.q}`).join("\n");
+  const keys      = ALL_POINTS.map(p => `  "${p.id}": "<2-3 sentence answer>"`).join(",\n");
+  const prompt = `You are a senior Indian capital markets analyst reading a DRHP filed with SEBI.
+
+Analyse the DRHP text below. Answer every question in 2-3 concise sentences using specific numbers, names, and dates from the document. If not found, write exactly: "Not disclosed in DRHP."
+
+DRHP TEXT:
+${text.slice(0, 900000)}
+
+QUESTIONS:
+${questions}
+
+Return ONE complete valid JSON object with all 25 keys. Do NOT truncate. No markdown or commentary outside the JSON:
+{
+${keys}
+}`;
+  const raw = await callAI(prompt, 16000);
+  onProgress(100);
+  return parseJSON(raw);
+}
+
+async function runSummary(results, companyName) {
+  const answersText       = ALL_POINTS.map(p => `${p.title}: ${results[p.id] || "Not disclosed"}`).join("\n");
+  const scoreCriteriaKeys = SCORE_CRITERIA.map(c => `  "${c.id}": { "score": <integer 1-10>, "rationale": "<one sentence>" }`).join(",\n");
+  const prompt = `You are a senior Indian capital markets analyst. Based on this DRHP analysis of ${companyName}, provide:
+1. Executive summary (4-5 sentences covering investment merit)
+2. A clear recommendation: "APPLY", "AVOID", or "NEUTRAL WITH CONDITIONS"
+3. Key reasons for recommendation (3-4 points, newline separated)
+4. Scores out of 10 for each criterion with one-line rationale
+
+ANALYSIS DATA:
+${answersText}
+
+Return ONLY valid JSON, no markdown, no extra text:
+{
+  "executive_summary": "<4-5 sentence summary>",
+  "recommendation": "<APPLY|AVOID|NEUTRAL WITH CONDITIONS>",
+  "recommendation_reasons": "<reason1\\nreason2\\nreason3>",
+  "overall_score": <integer 1-10>,
+${scoreCriteriaKeys}
+}`;
+  const raw = await callAI(prompt, 4000);
+  const clean = raw.replace(/```json|```/g, "").trim();
+  try { return JSON.parse(clean); } catch (_) {
+    try { const c = Math.max(clean.lastIndexOf('"}'), clean.lastIndexOf('",')); return JSON.parse(clean.slice(0, c + 2) + "\n}"); } catch (_) { return null; }
+  }
+}
+
+function parseJSON(raw) {
+  const clean = raw.replace(/```json|```/g, "").trim();
+  try { return JSON.parse(clean); } catch (_) {}
+  try { const cut = Math.max(clean.lastIndexOf('",'), clean.lastIndexOf('"}')); if (cut > 0) return JSON.parse(clean.slice(0, cut + 2) + "\n}"); } catch (_) {}
+  const result = {}, re = /"([a-z_]+)"\s*:\s*"((?:[^"\\]|\\.)*)"/g; let m;
+  while ((m = re.exec(clean)) !== null) result[m[1]] = m[2].replace(/\\n/g, "\n").replace(/\\"/g, '"');
+  if (Object.keys(result).length > 0) return result;
+  throw new Error("Could not parse AI response. Please try again.");
+}
+
+/* ══ Data ══ */
+const ALL_POINTS = [
+  { id:"biz_overview",      tab:"business",   title:"Business Overview",               q:"What does the company do? Describe primary revenue streams, products/services, business model, and key geographies. Asset-heavy or asset-light?" },
+  { id:"objects_issue",     tab:"business",   title:"Objects of the Issue",            q:"What is the purpose of the IPO? Break down Fresh Issue vs OFS amounts. Where will fresh issue proceeds be deployed and on what timeline?" },
+  { id:"competitive",       tab:"business",   title:"Competitive Landscape",           q:"Who are the named competitors? What is the company's stated market share? Is competitive moat clearly articulated?" },
+  { id:"tam",               tab:"business",   title:"Addressable Market (TAM)",        q:"What is the Total Addressable Market cited? Who commissioned the industry report? Are growth assumptions credible?" },
+  { id:"rev_concentration", tab:"business",   title:"Revenue Concentration",           q:"What % of revenue from top 5 and top 10 customers? Are large clients named? What is geographic revenue concentration?" },
+  { id:"rev_profit",        tab:"financials", title:"Revenue & Profitability",         q:"Summarise 3-year revenue, EBITDA, and PAT with actual numbers. Are margins improving or deteriorating? Any exceptional income inflating PAT?" },
+  { id:"cashflow",          tab:"financials", title:"Cash Flow Analysis",              q:"What is Operating Cash Flow vs reported PAT each year? Is OCF consistently positive? Any divergence suggesting aggressive revenue recognition?" },
+  { id:"balance_sheet",     tab:"financials", title:"Balance Sheet Quality",           q:"What is total debt, D/E ratio, and interest coverage? How large are goodwill/intangibles? What are the contingent liabilities?" },
+  { id:"working_cap",       tab:"financials", title:"Working Capital Cycle",           q:"What are debtor days, creditor days, and inventory days? Is the cash conversion cycle improving or worsening vs stated peers?" },
+  { id:"accounting",        tab:"financials", title:"Accounting Policy Changes",       q:"Any changes in accounting policies for revenue recognition, depreciation or provisioning? Any financial restatements?" },
+  { id:"promoter",          tab:"governance", title:"Promoter Background",             q:"Who are the promoters? Prior track record? Any SEBI/RBI/MCA penalties, criminal proceedings, pledged shares, or insolvency events?" },
+  { id:"shareholding",      tab:"governance", title:"Shareholding Structure",          q:"Promoter stake pre and post IPO? Who are anchor/institutional investors? What are SEBI lock-in periods for key shareholders?" },
+  { id:"rpt",               tab:"governance", title:"Related Party Transactions",      q:"What are significant RPTs? Which promoter entities are involved? Loans, rent, or sales to related parties? Are they arm's-length?" },
+  { id:"mgmt",              tab:"governance", title:"Management Quality",              q:"Who are CEO, CFO, and key board members? Senior management exits in last 2-3 years? Are independent directors genuinely independent?" },
+  { id:"dividends",         tab:"governance", title:"Dividend & Capital Allocation",   q:"What is dividend history? How have retained earnings been deployed? Historical RoCE? Any value-destructive acquisitions?" },
+  { id:"litigation",        tab:"risk",       title:"Litigation & Contingencies",      q:"Material pending litigations? Quantify tax disputes, SEBI/MCA investigations, consumer or labour cases. Total contingent liability?" },
+  { id:"risk_factors",      tab:"risk",       title:"Key Risk Factors",                q:"Beyond boilerplate, what are the 5 most material risks — concentration, regulatory, technology, competition, or macro?" },
+  { id:"regulatory",        tab:"risk",       title:"Regulatory & Licence Dependency", q:"What critical licences does the company hold? Renewals pending? Business dependent on government contracts, tenders, or subsidies?" },
+  { id:"sebi_obs",          tab:"risk",       title:"SEBI Observations",               q:"How many rounds of SEBI queries? Significant comments on disclosure quality? Was the DRHP ever withdrawn and refiled?" },
+  { id:"esg",               tab:"risk",       title:"ESG & BRSR Disclosures",          q:"Are BRSR disclosures substantive or performative? Environmental penalties, social controversies, or governance failures on record?" },
+  { id:"technology",        tab:"operations", title:"Technology & Infrastructure",     q:"Is core technology proprietary or licensed? Annual IT capex? Cybersecurity incidents disclosed? Third-party platform dependencies?" },
+  { id:"employees",         tab:"operations", title:"Employee Metrics & HR Risk",      q:"Total headcount and attrition rate? Significant employee litigations? ESOP pool size and dilution impact?" },
+  { id:"peer_val",          tab:"operations", title:"Peer Comparison & Valuation",     q:"Listed peers cited? Compare P/E, EV/EBITDA, RoE, RoCE. Does IPO price represent a premium or discount vs peers?" },
+  { id:"auditor",           tab:"operations", title:"Auditor Credentials",             q:"Who is the statutory auditor — Big 4 or smaller? Audit qualifications or emphasis-of-matter paragraphs? Auditor change before filing?" },
+  { id:"proceeds",          tab:"operations", title:"Use of Proceeds & Deployment",    q:"How is fresh issue money being used? Proportion for general corporate purposes? SEBI-mandated monitoring agency?" },
+];
+const TABS = [
+  { id:"business",   label:"Business",     icon:"◈", color:"#16A34A", lightBg:"#F0FDF4", border:"#86EFAC" },
+  { id:"financials", label:"Financials",   icon:"₹", color:"#2563EB", lightBg:"#EFF6FF", border:"#93C5FD" },
+  { id:"governance", label:"Governance",   icon:"⬡", color:"#9333EA", lightBg:"#FAF5FF", border:"#D8B4FE" },
+  { id:"risk",       label:"Risk & Legal", icon:"⚑", color:"#DC2626", lightBg:"#FEF2F2", border:"#FCA5A5" },
+  { id:"operations", label:"Operations",   icon:"⬢", color:"#EA580C", lightBg:"#FFF7ED", border:"#FED7AA" },
+  { id:"summary",    label:"Summary",      icon:"★", color:"#0F172A", lightBg:"#F8FAFC", border:"#CBD5E1" },
+];
+const SCORE_CRITERIA = [
+  { id:"sc_business",   label:"Business Model Clarity"   },
+  { id:"sc_financials", label:"Financial Performance"     },
+  { id:"sc_cashflow",   label:"Cash Flow Quality"         },
+  { id:"sc_balance",    label:"Balance Sheet Strength"    },
+  { id:"sc_promoter",   label:"Promoter Quality"          },
+  { id:"sc_governance", label:"Corporate Governance"      },
+  { id:"sc_risk",       label:"Risk Profile"              },
+  { id:"sc_valuation",  label:"Valuation Attractiveness"  },
+  { id:"sc_management", label:"Management Track Record"   },
+  { id:"sc_compliance", label:"Regulatory & Compliance"   },
+];
+
+/* ══ History ══ */
+const histGet    = () => { try { return Object.keys(localStorage).filter(k=>k.startsWith("drhp:")).map(k=>{try{return{key:k,...JSON.parse(localStorage.getItem(k))};}catch(_){return null;}}).filter(Boolean).sort((a,b)=>b.key.localeCompare(a.key)); } catch(_){return[];} };
+const histSave   = (name,cName,pages,results,summary) => { try{ localStorage.setItem(`drhp:${Date.now()}`,JSON.stringify({name,companyName:cName,pages,date:new Date().toLocaleString("en-IN"),results,summary})); }catch(_){} };
+const histDelete = key => { try{ localStorage.removeItem(key); }catch(_){} };
+
+/* ══ Export helpers ══ */
+const safeName = n => (n||"DRHP").replace(/[^a-zA-Z0-9 ]/g,"").trim().replace(/\s+/g,"_");
+function dlBlob(blob,name){const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();document.body.removeChild(a);setTimeout(()=>URL.revokeObjectURL(a.href),1000);}
+function exportTXT(cN,fN,pg,res,sum){let t=`DRHP ANALYSIS REPORT\n${"=".repeat(70)}\nCompany  : ${cN}\nDocument : ${fN}\nPages    : ${pg||"N/A"}\nGenerated: ${new Date().toLocaleString("en-IN")}\n`;if(sum){t+=`\n${"=".repeat(70)}\nSUMMARY\n${"=".repeat(70)}\nRecommendation : ${sum.recommendation}\nOverall Score  : ${sum.overall_score}/10\n\n${sum.executive_summary}\n\nKey Reasons:\n`;(sum.recommendation_reasons||"").split("\n").filter(Boolean).forEach(r=>{t+=`  • ${r.replace(/^[-•*]\s*/,"")}\n`;});t+="\nScorecard:\n";SCORE_CRITERIA.forEach(c=>{const s=sum[c.id];t+=`  ${c.label}: ${s?.score||"N/A"}/10 — ${s?.rationale||""}\n`;});}TABS.filter(x=>x.id!=="summary").forEach(tab=>{t+=`\n\n${"─".repeat(70)}\n${tab.label.toUpperCase()}\n${"─".repeat(70)}\n`;ALL_POINTS.filter(p=>p.tab===tab.id).forEach((p,i)=>{t+=`\n${i+1}. ${p.title}\n   Q: ${p.q}\n   A: ${res[p.id]||"Not available"}\n`;});});dlBlob(new Blob([t],{type:"text/plain"}),`${safeName(cN)}_DRHP.txt`);}
+function exportMD(cN,fN,pg,res,sum){let t=`# DRHP Analysis — ${cN}\n\n**Document:** ${fN}  \n**Pages:** ${pg||"N/A"}  \n**Generated:** ${new Date().toLocaleString("en-IN")}\n\n---\n`;if(sum){const ic=sum.recommendation==="APPLY"?"🟢":sum.recommendation==="AVOID"?"🔴":"🟡";t+=`\n## ${ic} ${sum.recommendation} — Score: ${sum.overall_score}/10\n\n${sum.executive_summary}\n\n**Key Reasons:**\n`;(sum.recommendation_reasons||"").split("\n").filter(Boolean).forEach(r=>{t+=`- ${r.replace(/^[-•*]\s*/,"")}\n`;});t+=`\n### Scorecard\n\n| # | Parameter | Score | Rationale |\n|---|-----------|-------|-----------|\n`;SCORE_CRITERIA.forEach((c,i)=>{const s=sum[c.id];t+=`| ${i+1} | ${c.label} | **${s?.score||"N/A"}/10** | ${s?.rationale||"—"} |\n`;});}TABS.filter(x=>x.id!=="summary").forEach(tab=>{t+=`\n---\n\n## ${tab.icon} ${tab.label}\n`;ALL_POINTS.filter(p=>p.tab===tab.id).forEach((p,i)=>{t+=`\n### ${i+1}. ${p.title}\n\n> **Q:** ${p.q}\n\n${res[p.id]||"Not available"}\n`;});});dlBlob(new Blob([t],{type:"text/markdown"}),`${safeName(cN)}_DRHP.md`);}
+function exportJSON(cN,fN,pg,res,sum){dlBlob(new Blob([JSON.stringify({company:cN,document:fN,pages:pg,generated:new Date().toISOString(),summary:sum,analysis:TABS.filter(x=>x.id!=="summary").map(tab=>({section:tab.label,points:ALL_POINTS.filter(p=>p.tab===tab.id).map(pt=>({title:pt.title,question:pt.q,answer:res[pt.id]||"Not available"}))}))},null,2)],{type:"application/json"}),`${safeName(cN)}_DRHP.json`);}
+function exportWord(cN,fN,pg,res,sum){let body=`<h1 style="color:#0D2E6E;font-family:Calibri">DRHP Analysis — ${cN}</h1><p style="font-family:Calibri"><b>Document:</b> ${fN}<br/><b>Pages:</b> ${pg||"N/A"}<br/><b>Generated:</b> ${new Date().toLocaleString("en-IN")}</p><hr/>`;if(sum){const rc=sum.recommendation==="APPLY"?"#16A34A":sum.recommendation==="AVOID"?"#DC2626":"#EA580C";body+=`<h2 style="font-family:Calibri;color:#0D2E6E">Summary</h2><div style="background:${rc}18;border-left:5px solid ${rc};padding:14px"><p style="font-size:16pt;font-weight:bold;color:${rc};font-family:Calibri;margin:0">${sum.recommendation}</p><p style="font-family:Calibri;margin:4px 0 0">Score: <b>${sum.overall_score}/10</b></p></div><p style="font-family:Calibri;line-height:1.7;margin:10px 0">${sum.executive_summary}</p><ul style="font-family:Calibri">`;(sum.recommendation_reasons||"").split("\n").filter(Boolean).forEach(r=>{body+=`<li>${r.replace(/^[-•*]\s*/,"")}</li>`;});body+=`</ul><table border="1" cellpadding="8" cellspacing="0" style="border-collapse:collapse;width:100%;font-family:Calibri;margin-top:12px"><tr style="background:#0D2E6E"><th style="color:#fff">#</th><th style="color:#fff">Parameter</th><th style="color:#fff">Score</th><th style="color:#fff">Rationale</th></tr>`;SCORE_CRITERIA.forEach((c,i)=>{const s=sum[c.id];const sv=parseInt(s?.score)||0;const col=sv>=8?"#16A34A":sv>=6?"#EA580C":sv>=4?"#2563EB":"#DC2626";body+=`<tr style="background:${i%2===0?"#F9F9F7":"#F3F3EF"}"><td>${i+1}</td><td><b>${c.label}</b></td><td style="text-align:center;font-weight:bold;color:${col}">${sv}/10</td><td>${s?.rationale||"—"}</td></tr>`;});body+=`<tr style="background:#1A1A18"><td colspan="2" style="color:#fff;font-weight:bold">Overall</td><td colspan="2" style="color:${sum.overall_score>=7?"#4ADE80":"#FCD34D"};font-size:14pt;font-weight:bold;text-align:right">${sum.overall_score}/10</td></tr></table>`;}TABS.filter(x=>x.id!=="summary").forEach(tab=>{body+=`<h2 style="font-family:Calibri;color:${tab.color};border-bottom:2px solid ${tab.color};padding-bottom:4px;margin-top:24px">${tab.icon} ${tab.label}</h2>`;ALL_POINTS.filter(p=>p.tab===tab.id).forEach((pt,i)=>{const ans=res[pt.id]||"";const nd=!ans||ans.toLowerCase().includes("not disclosed");body+=`<div style="border:1px solid #E5E7EB;border-radius:4px;margin-bottom:12px;overflow:hidden"><div style="background:${tab.color}14;border-left:4px solid ${tab.color};padding:8px 14px"><b style="font-family:Calibri;color:${nd?"#DC2626":tab.color}">${String(i+1).padStart(2,"0")}. ${pt.title}</b></div><div style="padding:10px 14px;font-family:Calibri"><p style="color:#1D4ED8;font-weight:bold;font-size:9.5pt;margin:0 0 6px">Q: ${pt.q}</p><p style="color:#1A1A18;margin:0;line-height:1.7">${ans||"Not available"}</p></div></div>`;});});dlBlob(new Blob([`<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word"><head><meta charset="utf-8"/><style>body{font-family:Calibri,sans-serif;font-size:11pt;margin:2cm}@page{size:A4;margin:2cm}</style></head><body>${body}</body></html>`],{type:"application/vnd.ms-word;charset=utf-8"}),`${safeName(cN)}_DRHP.docx`);}
+function exportPDF(cN,fN,pg,res,sum){if(!window.jspdf){alert("PDF engine loading. Please wait.");return;}const{jsPDF}=window.jspdf;const doc=new jsPDF({orientation:"portrait",unit:"mm",format:"a4"});const PW=210,PH=297,ML=18,MR=18,MT=20,W=PW-ML-MR;let y=MT;const N=[13,46,110],G=[154,111,0],D=[26,26,24],M=[82,82,74],WH=[255,255,255],GR=[22,163,74],R=[220,38,38],O=[234,88,12];const TC={business:[22,163,74],financials:[37,99,235],governance:[147,51,234],risk:[220,38,38],operations:[234,88,12]};const sf=(st,sz)=>{doc.setFont("helvetica",st||"normal");doc.setFontSize(sz||10);};const sc=rgb=>doc.setTextColor(...rgb);const fi=rgb=>doc.setFillColor(...rgb);const ln=(x1,y1,x2,y2,rgb,lw)=>{doc.setLineWidth(lw||.3);doc.setDrawColor(...(rgb||[220,220,215]));doc.line(x1,y1,x2,y2);};const ft=()=>{const p=doc.internal.getCurrentPageInfo().pageNumber;doc.setFont("helvetica","normal");doc.setFontSize(8);doc.setTextColor(...M);doc.text(`LKR Advisors — ${cN}`,ML,PH-8);doc.text(`Page ${p}`,PW-MR,PH-8,{align:"right"});ln(ML,PH-12,PW-MR,PH-12,[220,220,215],.2);};const ck=n=>{if(y+(n||10)>PH-16){doc.addPage();y=MT;ft();}};const wr=(t,mw,fs)=>{sf("normal",fs||9.5);return doc.splitTextToSize(String(t||""),mw);};fi(N);doc.rect(0,0,PW,80,"F");sf("bold",11);sc(G);doc.text("LKR ADVISORS",ML,28);sf("normal",9);sc([180,200,230]);doc.text("DRHP Intelligence Report",ML,35);sf("bold",22);sc(WH);doc.splitTextToSize(cN||"Company",W).forEach((l,i)=>doc.text(l,ML,52+i*10));sf("normal",10);sc([160,185,220]);doc.text("Draft Red Herring Prospectus — AI Analysis Report",ML,72);y=95;fi([240,240,238]);doc.roundedRect(ML,y,W,32,2,2,"F");sf("bold",8);sc(M);doc.text("DOCUMENT",ML+6,y+8);doc.text("PAGES",ML+80,y+8);doc.text("DATE",ML+130,y+8);sf("normal",10);sc(D);doc.text((fN||"").replace(".pdf","").slice(0,28),ML+6,y+18);doc.text(String(pg||"N/A"),ML+80,y+18);doc.text(new Date().toLocaleDateString("en-IN",{day:"2-digit",month:"short",year:"numeric"}),ML+130,y+18);y=140;sf("italic",8);sc(M);wr("AI-generated for informational purposes only. Not investment advice. Consult a SEBI-registered advisor.",W).forEach(l=>{doc.text(l,ML,y);y+=5;});ft();if(sum){doc.addPage();y=MT;ft();sf("bold",16);sc(N);doc.text("Summary & Recommendation",ML,y);y+=7;ln(ML,y,PW-MR,y,N,.5);y+=8;const rec=sum.recommendation||"NEUTRAL";const rC=rec==="APPLY"?GR:rec==="AVOID"?R:O;fi(rC);doc.roundedRect(ML,y,W,20,2,2,"F");sf("bold",13);sc(WH);doc.text(rec,ML+6,y+8);sf("normal",9);sc([230,230,230]);doc.text("Recommendation",ML+6,y+14);sf("bold",16);sc(WH);doc.text(`${sum.overall_score}/10`,ML+W-20,y+10,{align:"right"});y+=26;fi([230,230,228]);doc.rect(ML,y,W,4,"F");fi(rC);doc.rect(ML,y,W*(sum.overall_score/10),4,"F");y+=10;sf("bold",10);sc(N);doc.text("Executive Summary",ML,y);y+=5;sf("normal",9.5);sc(D);wr(sum.executive_summary,W).forEach(l=>{ck(6);doc.text(l,ML,y);y+=5;});y+=4;if(sum.recommendation_reasons){ck(12);sf("bold",10);sc(N);doc.text("Key Reasons",ML,y);y+=5;sum.recommendation_reasons.split("\n").filter(Boolean).forEach(r=>{ck(8);wr("→  "+r.replace(/^[-•*]\s*/,""),W-4).forEach(l=>{sf("normal",9);sc(D);doc.text(l,ML+2,y);y+=5;});y+=1;});y+=3;}ck(20);sf("bold",10);sc(N);doc.text("Scorecard",ML,y);y+=5;fi(N);doc.rect(ML,y,W,8,"F");sf("bold",8);sc(WH);doc.text("#",ML+3,y+5.5);doc.text("Parameter",ML+10,y+5.5);doc.text("Score",ML+130,y+5.5);doc.text("Rationale",ML+152,y+5.5);y+=8;SCORE_CRITERIA.forEach((c,i)=>{ck(12);const s2=sum[c.id];const sv=parseInt(s2?.score)||0;const sC=sv>=8?GR:sv>=6?O:sv>=4?N:R;fi(i%2===0?[250,250,248]:[244,244,242]);doc.rect(ML,y,W,10,"F");ln(ML,y+10,ML+W,y+10,[220,220,215],.2);sf("normal",8);sc(M);doc.text(String(i+1),ML+3,y+6.5);sf("bold",8.5);sc(D);doc.text(c.label,ML+10,y+6.5);fi(sC);doc.roundedRect(ML+126,y+2,22,6,1.5,1.5,"F");sf("bold",8);sc(WH);doc.text(`${sv}/10`,ML+137,y+6.5,{align:"center"});sf("normal",7.5);sc(M);doc.splitTextToSize(s2?.rationale||"—",W-58).slice(0,2).forEach((l,ri)=>doc.text(l,ML+152,y+4.5+ri*4));y+=10;});const ov=parseInt(sum.overall_score)||0;fi(D);doc.rect(ML,y,W,10,"F");sf("bold",9);sc(WH);doc.text("Overall Score",ML+6,y+6.5);sf("bold",11);sc(ov>=7?[100,220,140]:ov>=5?[255,200,80]:[255,120,100]);doc.text(`${ov} / 10`,ML+W-6,y+6.5,{align:"right"});y+=18;}TABS.filter(t=>t.id!=="summary").forEach(tab=>{const pts=ALL_POINTS.filter(p=>p.tab===tab.id),tC=TC[tab.id]||N;doc.addPage();y=MT;ft();fi(tC);doc.rect(0,0,PW,18,"F");sf("bold",14);sc(WH);doc.text(`${tab.icon}  ${tab.label}`,ML,12.5);y=26;pts.forEach((pt,idx)=>{const ans=res[pt.id]||"",mu=!ans||ans.toLowerCase().includes("not disclosed");const qL=wr(`Q: ${pt.q}`,W-6,8.5),aL=wr(ans||"Not available",W-6,9),need=10+qL.length*4.5+aL.length*5+12;ck(need);fi(mu?[255,240,240]:[249,249,247]);doc.roundedRect(ML,y,W,need-4,2,2,"F");fi(mu?R:tC);doc.rect(ML,y,3,need-4,"F");fi(mu?R:tC);doc.roundedRect(ML+7,y+4,12,6,1.5,1.5,"F");sf("bold",7);sc(WH);doc.text(String(idx+1).padStart(2,"0"),ML+13,y+8.2,{align:"center"});sf("bold",10);sc(mu?[140,20,20]:[...tC]);doc.text(pt.title,ML+22,y+8.5);const bg=mu?"Not Disclosed":"Extracted",bW=doc.getTextWidth(bg)+6;fi(mu?[255,235,235]:[...tC].map(v=>Math.min(255,v+180)));doc.roundedRect(ML+W-bW-2,y+3.5,bW,6,1.5,1.5,"F");sf("bold",7);sc(mu?R:tC);doc.text(bg,ML+W-bW+1,y+8,{align:"left"});let cy=y+14;sf("bold",8);sc(N);qL.forEach(l=>{doc.text(l,ML+6,cy);cy+=4.5;});cy+=1;sf("normal",9);sc(D);aL.forEach(l=>{doc.text(l,ML+6,cy);cy+=5;});y=cy+7;});});doc.save(`${safeName(cN)}_DRHP_Analysis.pdf`);}
+
+/* ══ Export Dropdown ══ */
+function ExportDropdown({cN,fN,pg,res,sum,dark}){
+  const[open,setOpen]=useState(false);const ref=useRef(null);
+  useEffect(()=>{const h=e=>{if(ref.current&&!ref.current.contains(e.target))setOpen(false);};document.addEventListener("mousedown",h);return()=>document.removeEventListener("mousedown",h);},[]);
+  const bg=dark?"#1E293B":"#fff",brd=dark?"#334155":"#E2E8F0",txt=dark?"#F1F5F9":"#0F172A",muted=dark?"#64748B":"#94A3B8",tag=dark?"#0F172A":"#F1F5F9",hov=dark?"#0F172A":"#F8FAFC";
+  const opts=[{icon:"📄",label:"PDF",sub:"Formatted report",fn:()=>exportPDF(cN,fN,pg,res,sum)},{icon:"📝",label:"Word (.docx)",sub:"MS Word",fn:()=>exportWord(cN,fN,pg,res,sum)},{icon:"{}",label:"JSON",sub:"Structured data",fn:()=>exportJSON(cN,fN,pg,res,sum)},{icon:"#",label:"Markdown",sub:"Notion/GitHub",fn:()=>exportMD(cN,fN,pg,res,sum)},{icon:"T",label:"Plain Text",sub:".txt file",fn:()=>exportTXT(cN,fN,pg,res,sum)}];
+  return(<div ref={ref} style={{position:"relative",flexShrink:0}}><button onClick={()=>setOpen(!open)} style={{padding:"6px 14px",background:"#0D2E6E",border:"none",borderRadius:7,color:"#fff",fontSize:10,fontWeight:700,cursor:"pointer",display:"flex",alignItems:"center",gap:6}}>⬇ Export <span style={{fontSize:8,opacity:.7}}>▼</span></button>
+    {open&&<div style={{position:"absolute",bottom:"calc(100% + 8px)",right:0,background:bg,border:`1px solid ${brd}`,borderRadius:10,boxShadow:"0 8px 32px rgba(0,0,0,.18)",width:190,overflow:"hidden",zIndex:300}}><div style={{padding:"7px 12px",fontSize:9,fontWeight:700,color:muted,letterSpacing:1,textTransform:"uppercase",borderBottom:`1px solid ${brd}`}}>Export As</div>{opts.map(o=><div key={o.label} onClick={()=>{o.fn();setOpen(false);}} style={{padding:"9px 12px",cursor:"pointer",display:"flex",alignItems:"center",gap:10}} onMouseEnter={e=>e.currentTarget.style.background=hov} onMouseLeave={e=>e.currentTarget.style.background="transparent"}><span style={{width:26,height:26,background:tag,borderRadius:6,display:"flex",alignItems:"center",justifyContent:"center",fontSize:11,fontWeight:700,color:txt,flexShrink:0}}>{o.icon}</span><div><div style={{fontSize:12,fontWeight:600,color:txt}}>{o.label}</div><div style={{fontSize:9,color:muted}}>{o.sub}</div></div></div>)}</div>}
+  </div>);
+}
+
+/* ══ Summary Tab ══ */
+function SummaryTab({summary,loading,T}){
+  if(loading)return(<div style={{flex:1,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:16}}><div style={{fontSize:36,animation:"spin 1s linear infinite"}}>⟳</div><div style={{fontSize:14,fontWeight:700,color:T.text}}>Generating Summary & Scorecard…</div></div>);
+  if(!summary)return(<div style={{flex:1,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:12}}><div style={{fontSize:40}}>★</div><div style={{fontSize:14,fontWeight:700,color:T.text}}>Summary will appear after analysis</div></div>);
+  const rec=summary.recommendation||"NEUTRAL WITH CONDITIONS",rC=rec==="APPLY"?"#16A34A":rec==="AVOID"?"#DC2626":"#EA580C",rBg=rec==="APPLY"?"rgba(22,163,74,.08)":rec==="AVOID"?"rgba(220,38,38,.08)":"rgba(234,88,12,.08)",rBd=rec==="APPLY"?"#86EFAC":rec==="AVOID"?"#FCA5A5":"#FED7AA";
+  const ov=parseInt(summary.overall_score)||0;const gC=s=>s>=8?"#16A34A":s>=6?"#EA580C":s>=4?"#2563EB":"#DC2626";const gB=s=>s>=8?"rgba(22,163,74,.1)":s>=6?"rgba(234,88,12,.1)":s>=4?"rgba(37,99,235,.1)":"rgba(220,38,38,.1)";
+  const reasons=(summary.recommendation_reasons||"").split("\n").filter(Boolean);
+  return(<div style={{display:"flex",flexDirection:"column",gap:14}}>
+    <div style={{background:rBg,border:`1.5px solid ${rBd}`,borderRadius:12,padding:"18px 20px",display:"flex",alignItems:"center",gap:20}}><div style={{textAlign:"center",flexShrink:0}}><div style={{fontSize:10,fontWeight:700,color:rC,letterSpacing:1,textTransform:"uppercase",marginBottom:4}}>Recommendation</div><div style={{fontSize:22,fontWeight:800,color:rC}}>{rec}</div></div><div style={{width:1,height:50,background:rBd,flexShrink:0}}/><div style={{flex:1}}><div style={{fontSize:10,fontWeight:700,color:T.muted,textTransform:"uppercase",marginBottom:4}}>Overall Score</div><div style={{display:"flex",alignItems:"center",gap:10}}><div style={{fontSize:28,fontWeight:800,color:gC(ov)}}>{ov}<span style={{fontSize:14,color:T.muted,fontWeight:400}}>/10</span></div><div style={{flex:1,height:8,background:T.border,borderRadius:4,overflow:"hidden"}}><div style={{height:"100%",width:`${ov*10}%`,background:gC(ov),borderRadius:4,transition:"width .7s"}}/></div></div></div></div>
+    <div style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:10,padding:"14px 16px"}}><div style={{fontSize:10,fontWeight:700,color:T.text,letterSpacing:.8,textTransform:"uppercase",marginBottom:8}}>Executive Summary</div><div style={{fontSize:13,color:T.text,lineHeight:1.85}}>{summary.executive_summary}</div></div>
+    {reasons.length>0&&<div style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:10,padding:"14px 16px"}}><div style={{fontSize:10,fontWeight:700,color:T.text,letterSpacing:.8,textTransform:"uppercase",marginBottom:10}}>Key Reasons</div>{reasons.map((r,i)=><div key={i} style={{display:"flex",gap:10,alignItems:"flex-start",marginBottom:8}}><span style={{color:rC,fontWeight:700,fontSize:16,lineHeight:1.3,flexShrink:0}}>→</span><div style={{fontSize:13,color:T.text,lineHeight:1.75}}>{r.replace(/^[-•*]\s*/,"")}</div></div>)}</div>}
+    <div style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:10,overflow:"hidden"}}><div style={{padding:"11px 16px",background:T.alt,borderBottom:`1px solid ${T.border}`}}><div style={{fontSize:10,fontWeight:700,color:T.text,letterSpacing:.8,textTransform:"uppercase"}}>Scorecard — Marks out of 10</div></div>
+      <table style={{width:"100%",borderCollapse:"collapse"}}><thead><tr style={{background:T.alt}}>{["#","Parameter","Score","Rationale"].map((h,i)=><th key={h} style={{padding:"8px 14px",textAlign:i===2?"center":"left",fontSize:9,fontWeight:700,color:T.muted,letterSpacing:.8,textTransform:"uppercase",borderBottom:`1px solid ${T.border}`,whiteSpace:"nowrap"}}>{h}</th>)}</tr></thead>
+        <tbody>{SCORE_CRITERIA.map((c,i)=>{const s2=summary[c.id];const sv=parseInt(s2?.score)||0;return(<tr key={c.id} style={{background:i%2===0?T.card:T.alt,borderBottom:`1px solid ${T.border}`}}><td style={{padding:"10px 14px",fontSize:11,color:T.muted,fontWeight:600,width:36}}>{i+1}</td><td style={{padding:"10px 14px",fontSize:12.5,color:T.text,fontWeight:600}}>{c.label}</td><td style={{padding:"10px 14px",textAlign:"center",width:80}}><span style={{display:"inline-flex",alignItems:"center",justifyContent:"center",width:44,height:26,borderRadius:6,background:gB(sv),color:gC(sv),fontSize:13,fontWeight:800}}>{sv}/10</span></td><td style={{padding:"10px 14px",fontSize:12,color:T.sub,lineHeight:1.6}}>{s2?.rationale||"—"}</td></tr>);})}</tbody>
+      </table>
+      <div style={{padding:"10px 14px",background:"#0F172A",display:"flex",alignItems:"center",justifyContent:"space-between"}}><div style={{fontSize:12,fontWeight:700,color:"#fff"}}>Overall Score</div><div style={{fontSize:16,fontWeight:800,color:ov>=7?"#4ADE80":ov>=5?"#FCD34D":"#F87171"}}>{ov} / 10</div></div>
+    </div>
+  </div>);
+}
+
+/* ══ Main App ══ */
+function App(){
+  const[dark,setDark]=useState(()=>localStorage.getItem("drhp_dark")==="1");
+  const[file,setFile]=useState(null);const[loading,setLoading]=useState(false);
+  const[progress,setProgress]=useState(0);const[phase,setPhase]=useState("");
+  const[results,setResults]=useState(null);const[summary,setSummary]=useState(null);
+  const[loadSum,setLoadSum]=useState(false);const[error,setError]=useState(null);
+  const[pageCount,setPageCount]=useState(null);const[curFileName,setCurFileName]=useState("");
+  const[company,setCompany]=useState("");const[activeTab,setActiveTab]=useState("business");
+  const[leftPanel,setLeftPanel]=useState("upload");const[dragOver,setDragOver]=useState(false);
+  const[history,setHistory]=useState(()=>histGet());
+  const pdfReady=usePDFJS();useJsPDF();
+  const toggleDark=()=>{const nd=!dark;setDark(nd);localStorage.setItem("drhp_dark",nd?"1":"0");};
+  const refreshH=()=>setHistory(histGet());
+
+  const T={bg:dark?"#0B1222":"#F1F5F9",sidebar:dark?"#0F1C2E":"#FFFFFF",card:dark?"#152032":"#FFFFFF",alt:dark?"#1A2740":"#F8FAFC",hover:dark?"#1E2E46":"#F1F5F9",border:dark?"#1E3A5F":"#E2E8F0",borderA:dark?"#2D4E7A":"#CBD5E1",text:dark?"#F1F5F9":"#0F172A",sub:dark?"#94A3B8":"#475569",muted:dark?"#475569":"#94A3B8",tag:dark?"#1E293B":"#F1F5F9",tagT:dark?"#94A3B8":"#475569",accent:"#16A34A",goldBg:dark?"#1C1608":"#FFFBEB",goldBd:dark?"#92400E":"#FDE68A",goldT:dark?"#FCD34D":"#92400E"};
+
+  const handleFile=useCallback(f=>{if(!f)return;if(f.type!=="application/pdf"){setError("Please upload a PDF file.");return;}if(f.size>200*1024*1024){setError("PDF must be under 200 MB.");return;}setError(null);setResults(null);setSummary(null);setPageCount(null);setFile(f);setCurFileName(f.name);setCompany("");},[]);
+  const handleDrop=useCallback(e=>{e.preventDefault();setDragOver(false);const f=e.dataTransfer.files[0];if(f)handleFile(f);},[handleFile]);
+
+  const handleAnalyse=async()=>{
+    if(!file||!pdfReady)return;
+    setLoading(true);setError(null);setProgress(0);setSummary(null);
+    try{
+      setPhase("extracting");
+      const buf=await file.arrayBuffer();
+      const{text,totalPages}=await extractPDFText(buf,p=>setProgress(p));
+      setPageCount(totalPages);
+      if(text.trim().length<200)throw new Error("No readable text found. This may be a scanned/image-only PDF.");
+      const cName=await getCompanyName(text.slice(0,4000));setCompany(cName);
+      setPhase("analysing");
+      const data=await runAnalysis(text,p=>setProgress(p));
+      setResults(data);setActiveTab("business");
+      setLoading(false);setPhase("");setProgress(0);
+      setLoadSum(true);
+      const sumData=await runSummary(data,cName);setSummary(sumData);setLoadSum(false);
+      histSave(file.name,cName,totalPages,data,sumData);refreshH();
+    }catch(e){setError(e.message);setLoading(false);setPhase("");setProgress(0);setLoadSum(false);}
+  };
+  const handleReset=()=>{setFile(null);setResults(null);setSummary(null);setError(null);setLoading(false);setProgress(0);setPhase("");setPageCount(null);setCurFileName("");setCompany("");};
+  const loadFromH=item=>{setResults(item.results);setSummary(item.summary||null);setPageCount(item.pages);setCurFileName(item.name);setCompany(item.companyName||item.name?.replace(".pdf","")||"");setActiveTab("business");setError(null);setLeftPanel("upload");};
+  const delFromH=(key,e)=>{e.stopPropagation();histDelete(key);refreshH();};
+
+  const curTabDef=TABS.find(t=>t.id===activeTab);const curTabPts=ALL_POINTS.filter(p=>p.tab===activeTab);
+  const answCnt=results?Object.values(results).filter(v=>v&&!v.toLowerCase().includes("not disclosed")).length:0;
+
+  return(
+    <div style={{display:"flex",height:"100vh",background:T.bg,color:T.text,overflow:"hidden"}}>
+
+      {/* ── SIDEBAR ── */}
+      <div style={{width:272,minWidth:272,background:T.sidebar,borderRight:`1px solid ${T.border}`,display:"flex",flexDirection:"column",overflow:"hidden"}}>
+        <div style={{padding:"13px 14px 11px",borderBottom:`1px solid ${T.border}`,display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+          <div><div style={{fontSize:11,fontWeight:800,letterSpacing:1.8,textTransform:"uppercase",color:T.text}}>LKR Advisors</div><div style={{fontSize:9,color:T.muted,marginTop:1}}>DRHP Intelligence · Free</div></div>
+          <button onClick={toggleDark} style={{padding:"5px 10px",background:T.tag,border:`1px solid ${T.border}`,borderRadius:20,cursor:"pointer",fontSize:13,color:T.sub}}>{dark?"☀":"🌙"}</button>
+        </div>
+        <div style={{display:"flex",borderBottom:`1px solid ${T.border}`}}>
+          {[{id:"upload",label:"Upload"},{id:"history",label:`History${history.length>0?` (${history.length})`:""}`}].map(p=>(
+            <button key={p.id} onClick={()=>setLeftPanel(p.id)} style={{flex:1,padding:"8px 4px",background:leftPanel===p.id?T.card:"transparent",border:"none",borderBottom:leftPanel===p.id?`2px solid ${T.accent}`:"2px solid transparent",color:leftPanel===p.id?T.text:T.muted,fontSize:11,fontWeight:leftPanel===p.id?700:400,cursor:"pointer"}}>{p.label}</button>
+          ))}
+        </div>
+
+        {leftPanel==="upload"&&(
+          <div style={{flex:1,overflowY:"auto",padding:"12px",display:"flex",flexDirection:"column",gap:10}}>
+            <div style={{fontSize:9,fontWeight:700,color:T.muted,letterSpacing:1.4,textTransform:"uppercase"}}>Upload DRHP PDF · Up to 600 pages</div>
+            <div onDragOver={e=>{e.preventDefault();setDragOver(true);}} onDragLeave={()=>setDragOver(false)} onDrop={handleDrop} style={{position:"relative",display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:9,padding:"20px 12px",minHeight:168,textAlign:"center",cursor:"pointer",borderRadius:10,overflow:"hidden",border:file?`1.5px solid #16A34A`:dragOver?`1.5px solid ${T.accent}`:`1.5px dashed ${T.borderA}`,background:file?dark?"rgba(22,163,74,.07)":"#F0FDF4":dragOver?T.goldBg:T.alt,transition:"all .2s"}}>
+              <input type="file" accept="application/pdf" onChange={e=>handleFile(e.target.files[0])} style={{position:"absolute",top:0,left:0,width:"100%",height:"100%",opacity:0,cursor:"pointer",zIndex:10}}/>
+              {!file?(<><div style={{fontSize:30,pointerEvents:"none"}}>📄</div><div style={{fontSize:12,fontWeight:600,color:T.sub,pointerEvents:"none"}}>Drop DRHP here</div><div style={{fontSize:10,color:T.muted,lineHeight:1.65,pointerEvents:"none"}}>Click to browse · PDF only<br/>Max 200 MB · Up to 600 pages</div></>)
+              :(<><div style={{fontSize:28,pointerEvents:"none"}}>✅</div><div style={{fontSize:10,fontWeight:700,color:"#16A34A",wordBreak:"break-all",padding:"0 4px",pointerEvents:"none"}}>{file.name}</div><div style={{fontSize:9,color:T.muted,pointerEvents:"none"}}>{(file.size/1024/1024).toFixed(1)} MB{pageCount?` · ${pageCount} pages`:""}</div></>)}
+            </div>
+            <button disabled={!file||loading||!pdfReady} onClick={handleAnalyse} style={{width:"100%",padding:"11px",border:"none",borderRadius:8,cursor:(!file||loading||!pdfReady)?"not-allowed":"pointer",background:(!file||loading||!pdfReady)?T.tag:T.accent,color:(!file||loading||!pdfReady)?T.muted:"#fff",fontSize:11,fontWeight:700,letterSpacing:.8,textTransform:"uppercase"}}>
+              {loading?"⟳  Processing…":!pdfReady?"Loading PDF engine…":"▶  Run Analysis"}
+            </button>
+            {loading&&<div><div style={{fontSize:9,color:T.muted,marginBottom:4,textAlign:"center"}}>{phase==="extracting"?`Extracting text — ${progress}%`:`AI analysing ${pageCount} pages — ${progress}%`}</div><div style={{height:3,background:T.border,borderRadius:3,overflow:"hidden"}}><div style={{height:"100%",width:`${progress}%`,background:T.accent,borderRadius:3,transition:"width .3s ease"}}/></div></div>}
+            {file&&!loading&&<button onClick={handleReset} style={{width:"100%",padding:"7px",background:"transparent",border:`1px solid ${T.border}`,borderRadius:7,color:T.muted,fontSize:10,cursor:"pointer"}}>↺ Clear &amp; Upload New</button>}
+            <div style={{height:1,background:T.border}}/>
+            <div style={{background:T.goldBg,border:`1px solid ${T.goldBd}`,borderRadius:8,padding:"10px 12px",fontSize:10,color:T.goldT,lineHeight:1.75}}>
+              <strong style={{display:"block",marginBottom:3,fontSize:9,letterSpacing:.8,textTransform:"uppercase"}}>Powered by Google Gemini (Free)</strong>
+              Upload any DRHP up to 600 pages. AI reads the full document and answers 25 checkpoints + generates a scorecard. Completely free to use.
+            </div>
+          </div>
+        )}
+
+        {leftPanel==="history"&&(
+          <div style={{flex:1,overflowY:"auto",padding:"10px 12px",display:"flex",flexDirection:"column",gap:6}}>
+            {history.length===0&&<div style={{textAlign:"center",color:T.muted,fontSize:11,padding:"36px 0",lineHeight:1.8}}>No past analyses yet.<br/>Upload a DRHP to get started.</div>}
+            {history.map(item=>(
+              <div key={item.key} onClick={()=>loadFromH(item)} style={{padding:"10px 12px",background:T.card,border:`1px solid ${T.border}`,borderRadius:9,cursor:"pointer",transition:"all .15s",position:"relative"}} onMouseEnter={e=>{e.currentTarget.style.borderColor=T.borderA;e.currentTarget.style.background=T.hover;}} onMouseLeave={e=>{e.currentTarget.style.borderColor=T.border;e.currentTarget.style.background=T.card;}}>
+                <div style={{fontSize:12,fontWeight:700,color:T.text,marginBottom:2,paddingRight:22,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{item.companyName||item.name?.replace(".pdf","")||"Unknown"}</div>
+                <div style={{fontSize:9,color:T.muted,marginBottom:2,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>📄 {item.name}</div>
+                <div style={{fontSize:9,color:T.muted}}>{item.pages} pages · {item.date}</div>
+                {item.summary&&<div style={{fontSize:9,marginTop:3,fontWeight:700,color:item.summary.recommendation==="APPLY"?"#16A34A":item.summary.recommendation==="AVOID"?"#DC2626":"#EA580C"}}>{item.summary.recommendation} · Score: {item.summary.overall_score}/10</div>}
+                <button onClick={e=>delFromH(item.key,e)} style={{position:"absolute",top:8,right:8,background:"transparent",border:"none",color:T.muted,cursor:"pointer",fontSize:14,lineHeight:1,padding:2}}>×</button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* ── RIGHT PANEL ── */}
+      <div style={{flex:1,display:"flex",flexDirection:"column",overflow:"hidden"}}>
+        <div style={{padding:"12px 22px 0",borderBottom:`1px solid ${T.border}`,background:T.sidebar,flexShrink:0}}>
+          <div style={{paddingBottom:10,display:"flex",alignItems:"flex-start",justifyContent:"space-between",gap:12}}>
+            <div style={{flex:1,minWidth:0}}>
+              <div style={{fontSize:10,fontWeight:700,color:T.muted,letterSpacing:1.5,textTransform:"uppercase",marginBottom:2}}>DRHP Analysis · LKR Advisors</div>
+              <div style={{fontSize:20,fontWeight:800,color:T.text,letterSpacing:-0.5,lineHeight:1.2,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{company&&results?company:<span style={{color:T.muted,fontWeight:400,fontSize:15}}>Upload a DRHP to begin</span>}</div>
+              {results&&curFileName&&<div style={{fontSize:10,color:T.muted,marginTop:3,display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}><span>📄 {curFileName}</span>{pageCount&&<span>· {pageCount} pages</span>}{summary&&<span style={{fontWeight:700,color:summary.recommendation==="APPLY"?"#16A34A":summary.recommendation==="AVOID"?"#DC2626":"#EA580C"}}>· {summary.recommendation} ({summary.overall_score}/10)</span>}</div>}
+            </div>
+            <button onClick={toggleDark} style={{padding:"6px 12px",background:T.tag,border:`1px solid ${T.border}`,borderRadius:8,cursor:"pointer",fontSize:12,color:T.sub,flexShrink:0,fontWeight:500}}>{dark?"☀️ Light":"🌙 Dark"}</button>
+          </div>
+          <div style={{display:"flex",overflowX:"auto"}}>
+            {TABS.map(tab=>{const isA=activeTab===tab.id;return(
+              <button key={tab.id} onClick={()=>setActiveTab(tab.id)} style={{padding:"6px 14px",border:"none",borderBottom:isA?`2.5px solid ${tab.color}`:"2.5px solid transparent",background:isA?dark?`${tab.color}14`:tab.lightBg:"transparent",color:isA?tab.color:T.muted,fontSize:11,fontWeight:isA?700:400,cursor:"pointer",display:"flex",alignItems:"center",gap:5,whiteSpace:"nowrap",transition:"all .15s",borderRadius:isA?"6px 6px 0 0":0}}>
+                <span style={{fontSize:12}}>{tab.icon}</span>{tab.label}{tab.id==="summary"&&loadSum&&<span style={{fontSize:9,color:tab.color}}>⟳</span>}
+              </button>);})}
+          </div>
+        </div>
+
+        <div style={{flex:1,overflowY:"auto",padding:"16px 22px 20px",display:"flex",flexDirection:"column",gap:10,background:T.bg}}>
+          {error&&<div style={{padding:"11px 14px",background:"rgba(220,38,38,.08)",border:"1px solid #FCA5A5",borderRadius:8,color:"#DC2626",fontSize:12,display:"flex",gap:8,flexShrink:0}}><span>⚠</span><span>{error}</span></div>}
+          {!loading&&!results&&!error&&(
+            <div style={{flex:1,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:12,padding:40}}>
+              <div style={{fontSize:44}}>📊</div>
+              <div style={{fontSize:16,fontWeight:700,color:T.text}}>Ready to Analyse</div>
+              <div style={{fontSize:12,color:T.muted,textAlign:"center",lineHeight:1.85,maxWidth:440}}>Upload any DRHP — up to 600 pages. AI answers 25 checkpoints across business, financials, governance, risk &amp; operations, then generates a full scorecard with a clear recommendation. Completely free.</div>
+              <div style={{display:"flex",flexWrap:"wrap",gap:5,justifyContent:"center",maxWidth:540,marginTop:4}}>{ALL_POINTS.map(p=><div key={p.id} style={{padding:"3px 9px",background:T.tag,borderRadius:20,fontSize:10,color:T.tagT,fontWeight:500}}>{p.title}</div>)}</div>
+            </div>
+          )}
+          {loading&&(<div style={{flex:1,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:16}}><div style={{fontSize:36,animation:"spin 1s linear infinite",color:T.accent}}>⟳</div><div style={{fontSize:15,fontWeight:700,color:T.text}}>{phase==="extracting"?"Extracting PDF text…":"AI is reading the DRHP…"}</div><div style={{fontSize:11,color:T.muted,textAlign:"center",lineHeight:1.7}}>{phase==="extracting"?`Reading page by page — ${progress}% done`:`Analysing all ${pageCount} pages across 25 checkpoints`}</div><div style={{width:240,height:3,background:T.border,borderRadius:3,overflow:"hidden"}}><div style={{height:"100%",width:`${progress}%`,background:T.accent,borderRadius:3,transition:"width .3s"}}/></div></div>)}
+          {results&&activeTab==="summary"&&<SummaryTab summary={summary} loading={loadSum} T={T}/>}
+          {results&&activeTab!=="summary"&&curTabDef&&curTabPts.map((pt,idx)=>{
+            const ans=results[pt.id]||"",muted=!ans||ans.toLowerCase().includes("not disclosed")||ans.toLowerCase().includes("not available"),tc=curTabDef;
+            return(<div key={pt.id} style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:10,flexShrink:0,transition:"border-color .15s"}} onMouseEnter={e=>e.currentTarget.style.borderColor=T.borderA} onMouseLeave={e=>e.currentTarget.style.borderColor=T.border}>
+              <div style={{padding:"9px 14px",display:"flex",alignItems:"center",gap:9,borderBottom:`1px solid ${T.border}`,background:dark?`${tc.color}12`:tc.lightBg,borderRadius:"10px 10px 0 0"}}>
+                <div style={{width:24,height:24,borderRadius:5,display:"flex",alignItems:"center",justifyContent:"center",fontSize:10,fontWeight:700,flexShrink:0,background:`${tc.color}22`,color:tc.color}}>{String(idx+1).padStart(2,"0")}</div>
+                <div style={{fontWeight:700,fontSize:12.5,color:T.text,flex:1}}>{pt.title}</div>
+                <div style={{fontSize:9,fontWeight:600,letterSpacing:.8,textTransform:"uppercase",padding:"2px 8px",borderRadius:20,background:muted?"rgba(220,38,38,.1)":`${tc.color}18`,color:muted?"#DC2626":tc.color,border:muted?"1px solid rgba(220,38,38,.3)":`1px solid ${dark?tc.color+"44":tc.border}`}}>{muted?"Not Disclosed":"Extracted"}</div>
+              </div>
+              <div style={{padding:"10px 14px"}}><div style={{fontSize:11,fontWeight:600,color:dark?"#60A5FA":"#1D4ED8",marginBottom:8,lineHeight:1.55}}>Q: {pt.q}</div><div style={{fontSize:13,color:T.text,lineHeight:1.85,whiteSpace:"pre-wrap"}}>{ans||"Not available in this document."}</div></div>
+            </div>);
+          })}
+        </div>
+
+        {results&&(
+          <div style={{padding:"8px 22px",background:T.sidebar,borderTop:`1px solid ${T.border}`,display:"flex",alignItems:"center",gap:14,flexShrink:0}}>
+            {[{l:"Total",v:"25",c:T.text},{l:"Found",v:String(answCnt),c:"#16A34A"},{l:"N/A",v:String(25-answCnt),c:"#DC2626"},{l:"Pages",v:String(pageCount||"—"),c:"#2563EB"}].map((s,i)=>(
+              <div key={s.l} style={{display:"flex",alignItems:"center",gap:14}}>{i>0&&<div style={{width:1,height:18,background:T.border}}/>}<div><div style={{fontSize:8,color:T.muted,letterSpacing:.8,textTransform:"uppercase",fontWeight:700}}>{s.l}</div><div style={{fontSize:13,fontWeight:700,color:s.c,marginTop:1}}>{s.v}</div></div></div>
+            ))}
+            {summary&&<><div style={{width:1,height:18,background:T.border}}/><div><div style={{fontSize:8,color:T.muted,letterSpacing:.8,textTransform:"uppercase",fontWeight:700}}>Verdict</div><div style={{fontSize:11,fontWeight:700,marginTop:1,color:summary.recommendation==="APPLY"?"#16A34A":summary.recommendation==="AVOID"?"#DC2626":"#EA580C"}}>{summary.recommendation} · {summary.overall_score}/10</div></div></>}
+            <div style={{width:1,height:18,background:T.border}}/>
+            <div style={{flex:1,overflow:"hidden"}}><div style={{fontSize:8,color:T.muted,letterSpacing:.8,textTransform:"uppercase",fontWeight:700}}>Company</div><div style={{fontSize:11,fontWeight:600,color:T.text,marginTop:1,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{company||curFileName.replace(".pdf","")}</div></div>
+            <ExportDropdown cN={company} fN={curFileName} pg={pageCount} res={results} sum={summary} dark={dark}/>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+const root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(React.createElement(App));
+</script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+{
+  "name": "lkr-drhp-analyser",
+  "version": "1.0.0",
+  "description": "LKR Advisors DRHP Intelligence Tool",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
